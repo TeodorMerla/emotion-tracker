@@ -42,20 +42,20 @@ pub fn list_lan_peers(state: State<LanSyncState>) -> Vec<LanPeer> {
 #[tauri::command]
 pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
     {
-        let mut running = state.running.lock().map_err(|e| e.to_string())?;
+        let running = state.running.lock().map_err(|e| e.to_string())?;
         if *running {
             return Ok("LAN sync already running".into());
         }
-        *running = true;
     }
 
-    let my_ip = local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".into());
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "emotion-tracker-device".into());
-    let instance_name = format!("et-{}", hostname.replace('.', "-"));
+    let clean_host: String = hostname
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let instance_name = format!("et-{}", clean_host);
 
     // Start mDNS broadcast & listener automatically in background
     let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
@@ -63,12 +63,18 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         SERVICE_TYPE,
         &instance_name,
         &format!("{}.local.", instance_name),
-        &my_ip,
+        "",
         SYNC_PORT,
         None,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .enable_addr_auto();
     mdns.register(service_info).map_err(|e| e.to_string())?;
+
+    {
+        let mut running = state.running.lock().map_err(|e| e.to_string())?;
+        *running = true;
+    }
 
     let receiver = mdns.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
     let peers_map = Arc::clone(&state.peers);
@@ -135,5 +141,5 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         }
     });
 
-    Ok(format!("Listening on {}:{}", my_ip, SYNC_PORT))
+    Ok(format!("Listening on port {}", SYNC_PORT))
 }

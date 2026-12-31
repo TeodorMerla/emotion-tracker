@@ -1,4 +1,4 @@
-import { shouldShowChangelog, markChangelogSeen, compareVersions } from "./syncUtils";
+import { shouldShowChangelog, markChangelogSeen } from "./syncUtils";
 import { getVersion } from '@tauri-apps/api/app';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 

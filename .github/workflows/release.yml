@@ -6,6 +6,7 @@ on:
 
 jobs:
   release-macos:
+    needs: release-android
     permissions:
       contents: write
     runs-on: macos-latest

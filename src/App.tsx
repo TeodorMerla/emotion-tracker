@@ -1,3 +1,4 @@
+import { shouldShowChangelog, markChangelogSeen } from "./syncUtils";
 import { getVersion } from '@tauri-apps/api/app';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 
@@ -486,17 +487,28 @@ export default function App() {
     getVersion().then(setAppVersion).catch(() => {});
   }, []);
 
+  const [showChangelog, setShowChangelog] = useState(false);
+  const [changelogNotes, setChangelogNotes] = useState<string>("");
+  useEffect(() => {
+    if (!appVersion || !shouldShowChangelog(appVersion)) return;
+    setShowChangelog(true);
+    import("@tauri-apps/api/core")
+      .then(({ invoke }) => invoke<string>("fetch_latest_release"))
+      .then((raw) => {
+        const data = JSON.parse(raw);
+        if (data?.notes) setChangelogNotes(String(data.notes));
+      })
+      .catch(() => {});
+  }, [appVersion]);
+
   const checkForUpdates = async (silent = false) => {
     if (!silent) setUpdateStatus("Checking for updates...");
     setCheckingUpdate(true);
     try {
       if (/android/i.test(navigator.userAgent)) {
-        const res = await fetch(
-          "https://github.com/TeodorMerla/emotion-tracker/releases/latest/download/latest.json",
-          { cache: "no-store" }
-        );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const { invoke } = await import("@tauri-apps/api/core");
+        const raw = await invoke<string>("fetch_latest_release");
+        const data = JSON.parse(raw);
         const latest = String(data.version || "").replace(/^v/, "");
         const current = (appVersion || (await getVersion())).replace(/^v/, "");
         const parse = (v: string) => v.split(".").map((n) => parseInt(n, 10) || 0);
@@ -2171,6 +2183,46 @@ export default function App() {
           </div>
         )}
       </div>
+      {showChangelog && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div
+            style={{
+              background: "#18181b",
+              color: "#f4f4f5",
+              borderRadius: 12,
+              padding: 20,
+              maxWidth: 420,
+              width: "100%",
+              boxShadow: "0 10px 30px rgba(0,0,0,0.4)",
+            }}
+          >
+            <h3 style={{ margin: "0 0 8px" }}>What's new in v{appVersion}</h3>
+            <p style={{ fontSize: 14, opacity: 0.85, whiteSpace: "pre-wrap" }}>
+              {changelogNotes || "Updated LAN sync discovery, Android update checks, and stability improvements."}
+            </p>
+            <button
+              onClick={() => {
+                markChangelogSeen(appVersion);
+                setShowChangelog(false);
+              }}
+              style={{ marginTop: 12, padding: "8px 14px", borderRadius: 8, cursor: "pointer" }}
+            >
+              Got it
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

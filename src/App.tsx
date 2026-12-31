@@ -490,15 +490,34 @@ export default function App() {
     if (!silent) setUpdateStatus("Checking for updates...");
     setCheckingUpdate(true);
     try {
+      if (/android/i.test(navigator.userAgent)) {
+        const res = await fetch(
+          "https://github.com/TeodorMerla/emotion-tracker/releases/latest/download/latest.json",
+          { cache: "no-store" }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const latest = String(data.version || "").replace(/^v/, "");
+        const current = (appVersion || (await getVersion())).replace(/^v/, "");
+        const parse = (v: string) => v.split(".").map((n) => parseInt(n, 10) || 0);
+        const [l, c] = [parse(latest), parse(current)];
+        const isNewer =
+          l[0] > c[0] ||
+          (l[0] === c[0] && l[1] > c[1]) ||
+          (l[0] === c[0] && l[1] === c[1] && l[2] > c[2]);
+        if (isNewer) {
+          setUpdateStatus(`Update v${latest} available. Opening download...`);
+          window.open("https://github.com/TeodorMerla/emotion-tracker/releases/latest", "_blank");
+        } else if (!silent) {
+          setUpdateStatus("You are up to date.");
+        }
+        return;
+      }
       const { check } = await import("@tauri-apps/plugin-updater");
       const { relaunch } = await import("@tauri-apps/plugin-process");
       const update = await check();
       if (update) {
         setUpdateStatus(`Found v${update.version}. Downloading...`);
-        if (/android/i.test(navigator.userAgent)) {
-          window.open("https://github.com/TeodorMerla/emotion-tracker/releases/latest", "_blank");
-          return;
-        }
         await update.downloadAndInstall();
         setUpdateStatus(`Installed v${update.version}. Restarting...`);
         await relaunch();

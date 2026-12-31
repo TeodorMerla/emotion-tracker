@@ -545,6 +545,9 @@ export default function App() {
     if (!aiConfig.lanSyncEnabled) {
       setLanPeers([]);
       setLanStatus(null);
+      import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("stop_lan_sync"))
+        .catch(() => {});
       return;
     }
     let active = true;

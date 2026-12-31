@@ -7,6 +7,8 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             lan_sync::start_lan_sync,
+            lan_sync::stop_lan_sync,
+            lan_sync::set_lan_token,
             lan_sync::list_lan_peers,
             lan_sync::update_lan_payload
         ])

@@ -1,8 +1,10 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 use tauri::State;
 use tiny_http::{Header, Method, Response, Server};
 
@@ -20,13 +22,21 @@ pub struct LanSyncState {
     pub peers: Arc<Mutex<HashMap<String, LanPeer>>>,
     pub latest_payload: Arc<Mutex<String>>,
     pub daemon: Arc<Mutex<Option<ServiceDaemon>>>,
-    pub running: Arc<Mutex<bool>>,
+    pub running: Arc<AtomicBool>,
+    pub sync_token: Arc<Mutex<Option<String>>>,
 }
 
 #[tauri::command]
 pub fn update_lan_payload(state: State<LanSyncState>, payload: String) {
     if let Ok(mut guard) = state.latest_payload.lock() {
         *guard = payload;
+    }
+}
+
+#[tauri::command]
+pub fn set_lan_token(state: State<LanSyncState>, token: Option<String>) {
+    if let Ok(mut guard) = state.sync_token.lock() {
+        *guard = token.filter(|t| !t.trim().is_empty());
     }
 }
 
@@ -40,12 +50,26 @@ pub fn list_lan_peers(state: State<LanSyncState>) -> Vec<LanPeer> {
 }
 
 #[tauri::command]
-pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
-    {
-        let running = state.running.lock().map_err(|e| e.to_string())?;
-        if *running {
-            return Ok("LAN sync already running".into());
+pub fn stop_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
+    state.running.store(false, Ordering::SeqCst);
+
+    if let Ok(mut d) = state.daemon.lock() {
+        if let Some(mdns) = d.take() {
+            let _ = mdns.shutdown();
         }
+    }
+
+    if let Ok(mut map) = state.peers.lock() {
+        map.clear();
+    }
+
+    Ok("LAN sync stopped".into())
+}
+
+#[tauri::command]
+pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
+    if state.running.load(Ordering::SeqCst) {
+        return Ok("LAN sync already running".into());
     }
 
     let hostname = hostname::get()
@@ -57,7 +81,6 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         .collect();
     let instance_name = format!("et-{}", clean_host);
 
-    // Start mDNS broadcast & listener automatically in background
     let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
     let service_info = ServiceInfo::new(
         SERVICE_TYPE,
@@ -71,22 +94,20 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
     .enable_addr_auto();
     mdns.register(service_info).map_err(|e| e.to_string())?;
 
-    {
-        let mut running = state.running.lock().map_err(|e| e.to_string())?;
-        *running = true;
-    }
+    state.running.store(true, Ordering::SeqCst);
 
     let receiver = mdns.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
     let peers_map = Arc::clone(&state.peers);
+    let running_browse = Arc::clone(&state.running);
     let my_name = instance_name.clone();
 
     thread::spawn(move || {
-        while let Ok(event) = receiver.recv() {
-            match event {
-                ServiceEvent::ServiceResolved(info) => {
+        while running_browse.load(Ordering::SeqCst) {
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(ServiceEvent::ServiceResolved(info)) => {
                     let fullname = info.get_fullname().to_string();
                     if fullname.starts_with(&my_name) {
-                        continue; // Ignore self
+                        continue;
                     }
                     if let Some(ip) = info.get_addresses().iter().next() {
                         let addr = format!("http://{}:{}", ip, info.get_port());
@@ -101,12 +122,13 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
                         }
                     }
                 }
-                ServiceEvent::ServiceRemoved(_, fullname) => {
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
                     if let Ok(mut map) = peers_map.lock() {
                         map.remove(&fullname);
                     }
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(_) => {}
             }
         }
     });
@@ -115,28 +137,52 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         *d = Some(mdns);
     }
 
-    // Start lightweight HTTP endpoint so peers can pull our JSON snapshot
     let payload_arc = Arc::clone(&state.latest_payload);
+    let token_arc = Arc::clone(&state.sync_token);
+    let running_http = Arc::clone(&state.running);
     thread::spawn(move || {
         let Ok(server) = Server::http(format!("0.0.0.0:{}", SYNC_PORT)) else {
+            running_http.store(false, Ordering::SeqCst);
             return;
         };
-        for request in server.incoming_requests() {
-            if request.method() == &Method::Get && request.url() == "/sync" {
-                let body = payload_arc
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_else(|_| "{}".into());
-                let mut resp = Response::from_string(body);
-                if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
-                    resp.add_header(h);
+        while running_http.load(Ordering::SeqCst) {
+            match server.recv_timeout(Duration::from_millis(500)) {
+                Ok(Some(request)) => {
+                    if request.method() == &Method::Get && request.url().starts_with("/sync") {
+                        let required_token = token_arc.lock().ok().and_then(|t| t.clone());
+                        if let Some(expected) = required_token {
+                            let header_ok = request.headers().iter().any(|h| {
+                                h.field.equiv("X-Sync-Token") && h.value.as_str() == expected
+                            });
+                            let query_ok = request
+                                .url()
+                                .split("token=")
+                                .nth(1)
+                                .map(|v| v.split('&').next().unwrap_or("") == expected)
+                                .unwrap_or(false);
+                            if !header_ok && !query_ok {
+                                let _ = request.respond(
+                                    Response::from_string("unauthorized").with_status_code(401),
+                                );
+                                continue;
+                            }
+                        }
+
+                        let body = payload_arc
+                            .lock()
+                            .map(|s| s.clone())
+                            .unwrap_or_else(|_| "{}".into());
+                        let mut resp = Response::from_string(body);
+                        if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
+                            resp.add_header(h);
+                        }
+                        let _ = request.respond(resp);
+                    } else {
+                        let _ = request.respond(Response::from_string("ok").with_status_code(200));
+                    }
                 }
-                if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", "*") {
-                    resp.add_header(h);
-                }
-                let _ = request.respond(resp);
-            } else {
-                let _ = request.respond(Response::from_string("ok").with_status_code(200));
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
     });

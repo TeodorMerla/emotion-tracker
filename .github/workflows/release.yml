@@ -48,14 +48,14 @@ jobs:
               data["platforms"][k]["url"] = direct
           with open("latest.json", "w") as f: json.dump(data, f, indent=2)
           '
-          NOTES=$(git log $(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)..HEAD --pretty=format:"- %s" || echo "Release $GITHUB_REF_NAME")
+          export NOTES=$(git log $(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)..HEAD --pretty=format:"- %s" || echo "Release $GITHUB_REF_NAME")
           python3 -c '
           import json, os
           notes = os.environ["NOTES"]
           with open("latest.json") as f: data = json.load(f)
           data["notes"] = notes
           with open("latest.json", "w") as f: json.dump(data, f, indent=2)
-          ' NOTES="$NOTES"
+          '
           gh release edit "$GITHUB_REF_NAME" --notes "$NOTES"
           gh release upload "$GITHUB_REF_NAME" latest.json --clobber
 

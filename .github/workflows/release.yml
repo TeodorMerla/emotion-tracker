@@ -31,6 +31,22 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --bundles app
+      - name: Rewrite latest.json URLs to direct download links
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" --pattern latest.json --clobber
+          python3 -c '
+          import json, os
+          v = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          direct = f"https://github.com/TeodorMerla/emotion-tracker/releases/download/v{v}/emotion-tracker.app.tar.gz"
+          with open("latest.json") as f: data = json.load(f)
+          for k in data.get("platforms", {}):
+              data["platforms"][k]["url"] = direct
+          with open("latest.json", "w") as f: json.dump(data, f, indent=2)
+          '
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
 
   release-android:
     permissions:

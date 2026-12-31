@@ -6,7 +6,6 @@ on:
 
 jobs:
   release-macos:
-    needs: release-android
     permissions:
       contents: write
     runs-on: macos-latest
@@ -61,6 +60,7 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" latest.json --clobber
 
   release-android:
+    needs: release-macos
     permissions:
       contents: write
     runs-on: ubuntu-latest

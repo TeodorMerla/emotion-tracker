@@ -38,11 +38,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          export TAR_ASSET=$(gh release view "$GITHUB_REF_NAME" --json assets -q '.assets[].name | select(endswith(".app.tar.gz"))' | head -n 1)
           gh release download "$GITHUB_REF_NAME" --pattern latest.json --clobber
           python3 -c '
           import json, os
           v = os.environ["GITHUB_REF_NAME"].lstrip("v")
-          direct = f"https://github.com/TeodorMerla/emotion-tracker/releases/download/v{v}/emotion-tracker.app.tar.gz"
+          asset = os.environ["TAR_ASSET"]
+          direct = f"https://github.com/TeodorMerla/emotion-tracker/releases/download/v{v}/{asset}"
           with open("latest.json") as f: data = json.load(f)
           for k in data.get("platforms", {}):
               data["platforms"][k]["url"] = direct
@@ -113,7 +115,7 @@ jobs:
             --ks /tmp/release.keystore \
             --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
             --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --out "emotion-tracker-v${VERSION}.apk" \
+            --out "emotion-tracker_${VERSION}_android.apk" \
             src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
           rm -f /tmp/release.keystore
       - name: Upload APK to GitHub Release
@@ -121,4 +123,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          gh release upload "$GITHUB_REF_NAME" "emotion-tracker-v${VERSION}.apk" --clobber
+          gh release upload "$GITHUB_REF_NAME" "emotion-tracker_${VERSION}_android.apk" --clobber

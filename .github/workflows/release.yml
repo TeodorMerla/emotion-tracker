@@ -66,7 +66,16 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
+          rm -rf src-tauri/gen/android
           npx tauri android init --ci
+          python3 -c '
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          with open(p) as f: x = f.read()
+          for perm in ("android.permission.INTERNET", "android.permission.CHANGE_WIFI_MULTICAST_STATE"):
+              tag = f"    <uses-permission android:name=\"{perm}\" />"
+              if perm not in x: x = x.replace("<application", f"{tag}\n\n    <application", 1)
+          with open(p, "w") as f: f.write(x)
+          '
           npx tauri android build --apk
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/release.keystore
           APKSIGNER="$(ls -1 $ANDROID_HOME/build-tools/*/apksigner | tail -n 1)"

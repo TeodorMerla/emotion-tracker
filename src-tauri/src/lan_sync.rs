@@ -1,15 +1,16 @@
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::State;
 use tiny_http::{Header, Method, Response, Server};
 
-const SERVICE_TYPE: &str = "_emotiontracker._tcp.local.";
 const SYNC_PORT: u16 = 47831;
+const DISCOVERY_PORT: u16 = 47832;
+const PEER_TTL_SECS: u64 = 10;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct LanPeer {
@@ -17,11 +18,18 @@ pub struct LanPeer {
     pub addr: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct BeaconPacket {
+    app: String,
+    id: String,
+    name: String,
+    port: u16,
+}
+
 #[derive(Clone, Default)]
 pub struct LanSyncState {
-    pub peers: Arc<Mutex<HashMap<String, LanPeer>>>,
+    pub peers: Arc<Mutex<HashMap<String, (LanPeer, Instant)>>>,
     pub latest_payload: Arc<Mutex<String>>,
-    pub daemon: Arc<Mutex<Option<ServiceDaemon>>>,
     pub running: Arc<AtomicBool>,
     pub sync_token: Arc<Mutex<Option<String>>>,
 }
@@ -42,27 +50,20 @@ pub fn set_lan_token(state: State<LanSyncState>, token: Option<String>) {
 
 #[tauri::command]
 pub fn list_lan_peers(state: State<LanSyncState>) -> Vec<LanPeer> {
-    state
-        .peers
-        .lock()
-        .map(|m| m.values().cloned().collect())
-        .unwrap_or_default()
+    if let Ok(mut map) = state.peers.lock() {
+        let now = Instant::now();
+        map.retain(|_, (_, last_seen)| now.duration_since(*last_seen).as_secs() < PEER_TTL_SECS);
+        return map.values().map(|(peer, _)| peer.clone()).collect();
+    }
+    Vec::new()
 }
 
 #[tauri::command]
 pub fn stop_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
     state.running.store(false, Ordering::SeqCst);
-
-    if let Ok(mut d) = state.daemon.lock() {
-        if let Some(mdns) = d.take() {
-            let _ = mdns.shutdown();
-        }
-    }
-
     if let Ok(mut map) = state.peers.lock() {
         map.clear();
     }
-
     Ok("LAN sync stopped".into())
 }
 
@@ -75,68 +76,76 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "emotion-tracker-device".into());
-    let clean_host: String = hostname
+    let clean_name: String = hostname
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let instance_name = format!("et-{}", clean_host);
-
-    let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
-    let service_info = ServiceInfo::new(
-        SERVICE_TYPE,
-        &instance_name,
-        &format!("{}.local.", instance_name),
-        "",
-        SYNC_PORT,
-        None,
-    )
-    .map_err(|e| e.to_string())?
-    .enable_addr_auto();
-    mdns.register(service_info).map_err(|e| e.to_string())?;
+    let instance_id = format!("et-{}", clean_name);
 
     state.running.store(true, Ordering::SeqCst);
 
-    let receiver = mdns.browse(SERVICE_TYPE).map_err(|e| e.to_string())?;
-    let peers_map = Arc::clone(&state.peers);
-    let running_browse = Arc::clone(&state.running);
-    let my_name = instance_name.clone();
-
+    // 1. UDP Broadcast Sender (announces this device every 2 seconds)
+    let running_tx = Arc::clone(&state.running);
+    let tx_id = instance_id.clone();
+    let tx_name = clean_name.clone();
     thread::spawn(move || {
-        while running_browse.load(Ordering::SeqCst) {
-            match receiver.recv_timeout(Duration::from_millis(500)) {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let fullname = info.get_fullname().to_string();
-                    if fullname.starts_with(&my_name) {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            return;
+        };
+        let _ = socket.set_broadcast(true);
+        let beacon = BeaconPacket {
+            app: "emotion-tracker".into(),
+            id: tx_id,
+            name: tx_name,
+            port: SYNC_PORT,
+        };
+        let Ok(bytes) = serde_json::to_vec(&beacon) else {
+            return;
+        };
+        let target = format!("255.255.255.255:{}", DISCOVERY_PORT);
+
+        while running_tx.load(Ordering::SeqCst) {
+            let _ = socket.send_to(&bytes, &target);
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+
+    // 2. UDP Broadcast Listener (discovers peers automatically)
+    let running_rx = Arc::clone(&state.running);
+    let peers_map = Arc::clone(&state.peers);
+    let my_id = instance_id;
+    thread::spawn(move || {
+        let Ok(socket) = UdpSocket::bind(format!("0.0.0.0:{}", DISCOVERY_PORT)) else {
+            return;
+        };
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 1024];
+
+        while running_rx.load(Ordering::SeqCst) {
+            if let Ok((len, src_addr)) = socket.recv_from(&mut buf) {
+                if let Ok(packet) = serde_json::from_slice::<BeaconPacket>(&buf[..len]) {
+                    if packet.app != "emotion-tracker" || packet.id == my_id {
                         continue;
                     }
-                    if let Some(ip) = info.get_addresses().iter().next() {
-                        let addr = format!("http://{}:{}", ip, info.get_port());
-                        let name = fullname
-                            .split('.')
-                            .next()
-                            .unwrap_or("Peer")
-                            .trim_start_matches("et-")
-                            .to_string();
-                        if let Ok(mut map) = peers_map.lock() {
-                            map.insert(fullname, LanPeer { name, addr });
-                        }
-                    }
-                }
-                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                    let peer_addr = format!("http://{}:{}", src_addr.ip(), packet.port);
                     if let Ok(mut map) = peers_map.lock() {
-                        map.remove(&fullname);
+                        map.insert(
+                            packet.id,
+                            (
+                                LanPeer {
+                                    name: packet.name,
+                                    addr: peer_addr,
+                                },
+                                Instant::now(),
+                            ),
+                        );
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {}
             }
         }
     });
 
-    if let Ok(mut d) = state.daemon.lock() {
-        *d = Some(mdns);
-    }
-
+    // 3. Lightweight HTTP server on SYNC_PORT (47831)
     let payload_arc = Arc::clone(&state.latest_payload);
     let token_arc = Arc::clone(&state.sync_token);
     let running_http = Arc::clone(&state.running);

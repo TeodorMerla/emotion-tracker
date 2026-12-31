@@ -102,10 +102,25 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         let Ok(bytes) = serde_json::to_vec(&beacon) else {
             return;
         };
-        let target = format!("255.255.255.255:{}", DISCOVERY_PORT);
+        let mut targets = vec![format!("255.255.255.255:{}", DISCOVERY_PORT)];
+        if let Ok(probe) = UdpSocket::bind("0.0.0.0:0") {
+            if probe.connect("8.8.8.8:80").is_ok() {
+                if let Ok(local_addr) = probe.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = local_addr.ip() {
+                        let o = v4.octets();
+                        let subnet_bcast = format!("{}.{}.{}.255:{}", o[0], o[1], o[2], DISCOVERY_PORT);
+                        if !targets.contains(&subnet_bcast) {
+                            targets.push(subnet_bcast);
+                        }
+                    }
+                }
+            }
+        }
 
         while running_tx.load(Ordering::SeqCst) {
-            let _ = socket.send_to(&bytes, &target);
+            for target in &targets {
+                let _ = socket.send_to(&bytes, target);
+            }
             thread::sleep(Duration::from_secs(2));
         }
     });
@@ -118,6 +133,7 @@ pub fn start_lan_sync(state: State<LanSyncState>) -> Result<String, String> {
         let Ok(socket) = UdpSocket::bind(format!("0.0.0.0:{}", DISCOVERY_PORT)) else {
             return;
         };
+        let _ = socket.set_broadcast(true);
         let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
         let mut buf = [0u8; 1024];
 

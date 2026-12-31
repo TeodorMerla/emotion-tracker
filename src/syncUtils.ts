@@ -94,3 +94,42 @@ export function markChangelogSeen(currentVersion: string): void {
     localStorage.setItem("et_last_seen_version", currentVersion);
   }
 }
+
+export function compareVersions(a: string, b: string): number {
+  const clean = (v: string) => v.trim().replace(/^v/i, "");
+  const [coreA, preA] = clean(a).split("-", 2);
+  const [coreB, preB] = clean(b).split("-", 2);
+
+  const numsA = coreA.split(".").map((n) => parseInt(n, 10) || 0);
+  const numsB = coreB.split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(numsA.length, numsB.length); i++) {
+    const diff = (numsA[i] || 0) - (numsB[i] || 0);
+    if (diff !== 0) return diff;
+  }
+
+  if (!preA && !preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
+    const pa = partsA[i];
+    const pb = partsB[i];
+    if (pa === undefined) return -1;
+    if (pb === undefined) return 1;
+    const na = Number(pa);
+    const nb = Number(pb);
+    const isNumA = !Number.isNaN(na) && /^\d+$/.test(pa);
+    const isNumB = !Number.isNaN(nb) && /^\d+$/.test(pb);
+    if (isNumA && isNumB) {
+      if (na !== nb) return na - nb;
+    } else if (isNumA !== isNumB) {
+      return isNumA ? -1 : 1;
+    } else {
+      const cmp = pa.localeCompare(pb);
+      if (cmp !== 0) return cmp;
+    }
+  }
+  return 0;
+}

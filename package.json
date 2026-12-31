@@ -1,7 +1,7 @@
 {
   "name": "emotion-tracker",
   "private": true,
-  "version": "0.1.4-alpha.2",
+  "version": "0.1.4-alpha.3",
   "type": "module",
   "scripts": {
     "dev": "vite",

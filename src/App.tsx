@@ -1,4 +1,4 @@
-import { shouldShowChangelog, markChangelogSeen } from "./syncUtils";
+import { shouldShowChangelog, markChangelogSeen, compareVersions } from "./syncUtils";
 import { getVersion } from '@tauri-apps/api/app';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 
@@ -552,6 +552,13 @@ export default function App() {
   }, []);
   const [lanPeers, setLanPeers] = useState<{ name: string; addr: string }[]>([]);
   const [lanStatus, setLanStatus] = useState<string | null>(null);
+
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("et_ai_config", JSON.stringify(aiConfig));
+    } catch {}
+  }, [aiConfig]);
 
   useEffect(() => {
     if (!aiConfig.lanSyncEnabled) {

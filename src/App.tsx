@@ -1,3 +1,4 @@
+import { getVersion } from '@tauri-apps/api/app';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 
 const AXES = [
@@ -480,6 +481,10 @@ export default function App() {
   const [connStatus, setConnStatus] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>('');
+  useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
+  }, []);
 
   const checkForUpdates = async (silent = false) => {
     if (!silent) setUpdateStatus("Checking for updates...");
@@ -490,6 +495,10 @@ export default function App() {
       const update = await check();
       if (update) {
         setUpdateStatus(`Found v${update.version}. Downloading...`);
+        if (/android/i.test(navigator.userAgent)) {
+          window.open("https://github.com/TeodorMerla/emotion-tracker/releases/latest", "_blank");
+          return;
+        }
         await update.downloadAndInstall();
         setUpdateStatus(`Installed v${update.version}. Restarting...`);
         await relaunch();
@@ -1595,7 +1604,7 @@ export default function App() {
               </div>
 
               <div style={{ marginBottom: '1rem', paddingTop: '0.9rem', borderTop: '1px solid #232735' }}>
-                <span style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#9ca3af', marginBottom: '0.55rem' }}>App Updates</span>
+                <span style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: '#9ca3af', marginBottom: '0.55rem' }}>App Updates{appVersion ? ` · v${appVersion}` : ''}</span>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', color: '#d4d4d8', cursor: 'pointer', marginBottom: '0.6rem' }}>
                   <input
                     type="checkbox"

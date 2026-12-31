@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">"emotion-tracker"</string>
+    <string name="main_activity_title">"emotion-tracker"</string>
+</resources>

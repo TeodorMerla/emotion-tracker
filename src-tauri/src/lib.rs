@@ -22,6 +22,11 @@ pub fn run() {
             lan_sync::stop_lan_sync,
             lan_sync::set_lan_token,
             lan_sync::list_lan_peers,
+            lan_sync::fetch_lan_peer,
+            lan_sync::push_lan_peer,
+            lan_sync::add_manual_peer,
+            lan_sync::get_local_sync_info,
+            lan_sync::get_lan_status,
             lan_sync::update_lan_payload
         ])
         .setup(|app| {

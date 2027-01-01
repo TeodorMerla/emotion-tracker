@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+import { QrPairModal } from "./QrPairModal";
 import { shouldShowChangelog, markChangelogSeen } from "./syncUtils";
 import { getVersion } from '@tauri-apps/api/app';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
@@ -552,6 +554,42 @@ export default function App() {
   }, []);
   const [lanPeers, setLanPeers] = useState<{ name: string; addr: string }[]>([]);
   const [lanStatus, setLanStatus] = useState<string | null>(null);
+  const [showQrPair, setShowQrPair] = useState(false);
+  const [dataSaverRestricted, setDataSaverRestricted] = useState(false);
+  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const [, forceSyncRender] = useState(0);
+  useEffect(() => {
+    if (lastSyncAt === null) return;
+    const id = window.setInterval(() => forceSyncRender((n) => n + 1), 5000);
+    return () => window.clearInterval(id);
+  }, [lastSyncAt]);
+
+  const [syncCount, setSyncCount] = useState(0);
+  const [aiPaused, setAiPaused] = useState(false);
+  const aiPausedRef = useRef(false);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const [showSyncDot, setShowSyncDot] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    const saved = localStorage.getItem('et_show_sync_dot');
+    return saved === null ? true : saved === 'true';
+  });
+  useEffect(() => {
+    localStorage.setItem('et_show_sync_dot', String(showSyncDot));
+  }, [showSyncDot]);
+
+  useEffect(() => {
+    const check = () => {
+      const bridge = (window as any).AndroidDataSaver;
+      if (bridge && typeof bridge.isRestricted === "function") {
+        try {
+          setDataSaverRestricted(Boolean(bridge.isRestricted()));
+        } catch {}
+      }
+    };
+    check();
+    document.addEventListener("visibilitychange", check);
+    return () => document.removeEventListener("visibilitychange", check);
+  }, []);
 
 
   useEffect(() => {
@@ -580,7 +618,16 @@ export default function App() {
         const poll = async () => {
           try {
             const peers = await invoke<{ name: string; addr: string }[]>("list_lan_peers");
-            if (active) setLanPeers(peers);
+            const st = await invoke<string>("get_lan_status");
+            if (active) {
+              setLanPeers(peers);
+              setLanStatus((prev) => {
+                if (prev && (prev.startsWith("Syncing") || prev.startsWith("Synced") || prev.startsWith("Sync failed"))) {
+                  return prev;
+                }
+                return st;
+              });
+            }
           } catch {}
         };
         poll();
@@ -613,48 +660,149 @@ export default function App() {
     })();
   }, [aiConfig.lanSyncEnabled, history, goals, tagColors]);
 
-  const syncWithLanPeer = async (peer: { name: string; addr: string }) => {
-    setLanStatus(`Syncing with ${peer.name}...`);
+  const syncWithLanPeer = async (peer: { name: string; addr: string }, silent = false) => {
+    if (!silent) setLanStatus(`Syncing with ${peer.name}...`);
     try {
-      const res = await fetch(`${peer.addr}/sync`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const remote = await res.json();
+      let rawJson: string;
+      try {
+        const base = peer.addr.startsWith("http") ? peer.addr.replace(/\/$/, "") : `http://${peer.addr}`;
+        const resp = await fetch(`${base}/sync`, { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        rawJson = await resp.text();
+      } catch {
+        rawJson = await invoke<string>("fetch_lan_peer", { addr: peer.addr });
+      }
+      const remote = JSON.parse(rawJson);
+
       let addedEntries = 0;
+      const mergedMap = new Map(history.map((e) => [e.date, e]));
       if (Array.isArray(remote.entries)) {
-        setHistory((prev) => {
-          const map = new Map(prev.map((e) => [e.date, e]));
-          for (const e of remote.entries as SavedEntry[]) {
-            if (!map.has(e.date)) {
-              map.set(e.date, e);
+        for (const e of remote.entries as SavedEntry[]) {
+          const local = mergedMap.get(e.date);
+          if (!local) {
+            mergedMap.set(e.date, e);
+            addedEntries++;
+          } else {
+            const remoteHasNewerAi =
+              !!e.ai_reflection &&
+              (!local.ai_reflection ||
+                JSON.stringify(local.ai_reflection) !== JSON.stringify(e.ai_reflection));
+            const remoteHasMoreCards =
+              Array.isArray(e.cards) &&
+              e.cards.length > (Array.isArray(local.cards) ? local.cards.length : 0);
+            const remoteIsPending =
+              e.ai_status === "pending" &&
+              !e.ai_reflection &&
+              local.ai_status !== "pending" &&
+              (!local.ai_reflection ||
+                (e.ai_requested_at &&
+                  (!local.ai_requested_at || e.ai_requested_at > local.ai_requested_at)));
+            if (remoteHasNewerAi || remoteHasMoreCards || remoteIsPending) {
+              mergedMap.set(e.date, {
+                ...local,
+                ...e,
+                ai_reflection: remoteIsPending
+                  ? undefined
+                  : (e.ai_reflection ?? local.ai_reflection),
+                ai_status: e.ai_reflection
+                  ? (e.ai_status ?? "done")
+                  : remoteIsPending
+                    ? "pending"
+                    : local.ai_status,
+                ai_requested_at: remoteIsPending
+                  ? (e.ai_requested_at ?? local.ai_requested_at)
+                  : (e.ai_requested_at ?? local.ai_requested_at),
+              });
               addedEntries++;
-            } else {
-              const local = map.get(e.date)!;
-              if (!local.ai_reflection && e.ai_reflection) {
-                map.set(e.date, e);
-                addedEntries++;
-              }
             }
           }
-          return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
-        });
+        }
       }
+      const mergedEntries = Array.from(mergedMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+      if (addedEntries > 0) {
+        setHistory(mergedEntries);
+      }
+
+      const goalMap = new Map(goals.map((g) => [g.id, g]));
+      let addedGoals = 0;
       if (Array.isArray(remote.goals)) {
-        setGoals((prev) => {
-          const map = new Map(prev.map((g) => [g.id, g]));
-          for (const g of remote.goals as Goal[]) {
-            if (!map.has(g.id)) map.set(g.id, g);
+        for (const g of remote.goals as Goal[]) {
+          if (!goalMap.has(g.id)) {
+            goalMap.set(g.id, g);
+            addedGoals++;
           }
-          return Array.from(map.values());
-        });
+        }
       }
+      const mergedGoals = Array.from(goalMap.values());
+      if (addedGoals > 0) {
+        setGoals(mergedGoals);
+      }
+      setLastSyncAt(Date.now());
+      setSyncCount((c) => c + 1);
+
+      const mergedTagColors =
+        remote.tagColors && typeof remote.tagColors === "object"
+          ? { ...remote.tagColors, ...tagColors }
+          : tagColors;
       if (remote.tagColors && typeof remote.tagColors === "object") {
-        setTagColors((prev) => ({ ...remote.tagColors, ...prev }));
+        setTagColors(mergedTagColors);
       }
-      setLanStatus(`Synced with ${peer.name} (${addedEntries} new/updated)`);
+
+      // Push merged state back so pairing is two-way
+      const payload = JSON.stringify({
+        updated_at: new Date().toISOString(),
+        goals: mergedGoals,
+        entries: mergedEntries,
+        tagColors: mergedTagColors,
+      });
+      await invoke("push_lan_peer", { addr: peer.addr, body: payload }).catch(() => {});
+
+      // Persist manual peer so it stays paired across restarts
+      try {
+        const saved: { name: string; addr: string }[] = JSON.parse(
+          localStorage.getItem("emotion_tracker_manual_peers") || "[]"
+        );
+        if (!saved.some((p) => p.addr === peer.addr)) {
+          saved.push(peer);
+          localStorage.setItem("emotion_tracker_manual_peers", JSON.stringify(saved));
+        }
+      } catch {}
+
+      if (!silent || addedEntries > 0 || addedGoals > 0) {
+        setLanStatus(`Synced with ${peer.name} (${addedEntries} updated)`);
+      }
     } catch (err) {
-      setLanStatus(err instanceof Error ? `Sync failed: ${err.message}` : "Sync failed");
+      if (!silent) {
+        setLanStatus(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   };
+
+  // Restore saved manual peers on startup & auto-sync every 10s
+  useEffect(() => {
+    try {
+      const saved: { name: string; addr: string }[] = JSON.parse(
+        localStorage.getItem("emotion_tracker_manual_peers") || "[]"
+      );
+      for (const p of saved) {
+        invoke("add_manual_peer", { name: p.name, addr: p.addr }).catch(() => {});
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!aiConfig.lanSyncEnabled) return;
+    const id = setInterval(() => {
+      invoke<{ name: string; addr: string }[]>("list_lan_peers")
+        .then((peers) => {
+          for (const peer of peers) {
+            syncWithLanPeer(peer, true);
+          }
+        })
+        .catch(() => {});
+    }, 10000);
+    return () => clearInterval(id);
+  }, [aiConfig.lanSyncEnabled, history, goals, tagColors]);
 
   const [activeDate, setActiveDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [mood, setMood] = useState<Record<AxisKey, number>>(() => {
@@ -676,6 +824,28 @@ export default function App() {
   const [tagInputs, setTagInputs] = useState<Record<string, string>>({});
   const [dragging, setDragging] = useState<AxisKey | null>(null);
   const [reflection, setReflection] = useState<Reflection | null>(null);
+  // AUTO_REFRESH_ACTIVE_ENTRY_FROM_SYNC
+  useEffect(() => {
+    const entry = history.find((e) => e.date === activeDate);
+    if (!entry) return;
+    if (entry.mood_web) {
+      setMood((prev) =>
+        JSON.stringify(prev) === JSON.stringify(entry.mood_web) ? prev : entry.mood_web
+      );
+    }
+    if (entry.cards) {
+      setCards((prev) =>
+        JSON.stringify(prev) === JSON.stringify(entry.cards) ? prev : entry.cards
+      );
+    }
+    if (entry.ai_reflection) {
+      setReflection((prev) =>
+        JSON.stringify(prev) === JSON.stringify(entry.ai_reflection)
+          ? prev
+          : entry.ai_reflection ?? null
+      );
+    }
+  }, [history, activeDate]);
   const [reflectJob, setReflectJob] = useState<ReflectingJob | null>(() => {
     try {
       const raw = localStorage.getItem(REFLECT_JOB_KEY);
@@ -860,7 +1030,7 @@ export default function App() {
   };
 
   const runReflectionApi = useCallback(
-    async (entryDate: string, entryMood: Record<AxisKey, number>, entryCards: Card[], currHistory: SavedEntry[], currGoals: Goal[]) => {
+    async (entryDate: string, entryMood: Record<AxisKey, number>, entryCards: Card[], currHistory: SavedEntry[], currGoals: Goal[], onProgress?: (chars: number, elapsedSec: number) => void) => {
       const recentHistory = currHistory
         .filter((e) => e.date !== entryDate)
         .slice(-5)
@@ -874,12 +1044,15 @@ export default function App() {
         new Set([...currHistory.flatMap((e) => e.cards.flatMap((c) => c.tags)), ...entryCards.flatMap((c) => c.tags)])
       ).sort();
 
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
       const res = await fetch(`${activeBaseUrl}/api/chat`, {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: aiConfig.model,
-          stream: false,
+          stream: true,
           format: 'json',
           messages: [
             { role: 'system', content: SYSTEM_PROMPT },
@@ -896,8 +1069,28 @@ export default function App() {
         }),
       });
       if (!res.ok) throw new Error(`Ollama returned ${res.status}`);
-      const data = await res.json();
-      return JSON.parse(data.message.content) as Reflection;
+      if (!res.body) throw new Error('Ollama returned an empty stream');
+      const start = Date.now();
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let content = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const chunk = JSON.parse(line);
+          if (chunk.message?.content) {
+            content += chunk.message.content;
+            onProgress?.(content.length, Math.round((Date.now() - start) / 1000));
+          }
+        }
+      }
+      return JSON.parse(content) as Reflection;
     },
     [activeBaseUrl, aiConfig.model]
   );
@@ -913,7 +1106,14 @@ export default function App() {
     setProcessingQueue(true);
     (async () => {
       try {
-        const parsed = await runReflectionApi(nextPending.date, nextPending.mood_web, nextPending.cards, history, goals);
+        const parsed = await runReflectionApi(
+          nextPending.date,
+          nextPending.mood_web,
+          nextPending.cards,
+          history,
+          goals,
+          (chars, elapsed) => setStatus(`Ollama generating ${nextPending.date}: ${chars} chars (${elapsed}s)`)
+        );
         if (cancelled) return;
         setHistory((prev) =>
           prev.map((e) =>
@@ -934,10 +1134,11 @@ export default function App() {
         }
         setStatus(`Processed queued reflection for ${nextPending.date}`);
         setTimeout(() => setStatus(null), 3000);
-      } catch {
-        // Ollama offline; leave pending
+      } catch (err) {
+        console.error("Queued AI reflection failed:", err);
+        setError(`AI queue failed for ${nextPending.date}: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
-        if (!cancelled) setProcessingQueue(false);
+        setProcessingQueue(false);
       }
     })();
 
@@ -1302,6 +1503,67 @@ export default function App() {
 
       <div style={{ maxWidth: 680, margin: '0 auto' }}>
         <header className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.15rem', gap: '0.5rem', position: 'relative' }}>
+          {showSyncDot && (() => {
+            const fresh = lastSyncAt !== null && Date.now() - lastSyncAt < 30000;
+            const color = fresh && syncCount >= 2 ? '#22c55e' : lastSyncAt ? '#f59e0b' : '#6b7280';
+            const label = fresh && syncCount >= 2
+              ? `Connected (auto-syncing, ${syncCount} syncs)`
+              : lastSyncAt
+                ? `One-off sync (last: ${new Date(lastSyncAt).toLocaleTimeString()})`
+                : 'Not synced';
+            return (
+              <span
+                title={label}
+                style={{
+                  position: 'absolute',
+                  top: -4,
+                  right: -4,
+                  width: 12,
+                  height: 12,
+                  border: '2px solid #0b0d12',
+                  zIndex: 50,
+                  borderRadius: 999,
+                  backgroundColor: color,
+                  boxShadow: fresh && syncCount >= 2 ? '0 0 6px #22c55e' : undefined,
+                  pointerEvents: 'auto',
+                  cursor: 'help',
+                }}
+              />
+            );
+          })()}
+          {(reflectJob || aiPaused) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !aiPausedRef.current;
+                  aiPausedRef.current = next;
+                  setAiPaused(next);
+                  if (next) {
+                    aiAbortRef.current?.abort();
+                    setStatus('AI generation paused (will resume from queue)');
+                  } else {
+                    setStatus('Resuming AI generation queue...');
+                  }
+                }}
+                style={{ fontSize: '0.72rem', padding: '0.2rem 0.45rem' }}
+              >
+                {aiPaused ? 'Resume AI' : 'Pause AI'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  aiPausedRef.current = true;
+                  setAiPaused(true);
+                  aiAbortRef.current?.abort();
+                  setStatus('AI generation stopped');
+                }}
+                style={{ fontSize: '0.72rem', padding: '0.2rem 0.45rem' }}
+              >
+                Stop AI
+              </button>
+            </div>
+          )}
           {!isNarrow ? (
             <nav style={{ display: 'flex', gap: '0.25rem', background: '#13161f', border: '1px solid #232735', padding: '0.25rem', borderRadius: 12 }}>
               {(['checkin', 'goals', 'timeline', 'book'] as Tab[]).map((t) => {
@@ -1591,6 +1853,41 @@ export default function App() {
                 {aiConfig.lanSyncEnabled && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', marginBottom: '0.4rem' }}>
                     {lanStatus && <div style={{ fontSize: '0.75rem', color: '#9ca3af' }}>{lanStatus}</div>}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.78rem', color: '#d1d5db', marginTop: 6, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={showSyncDot}
+                        onChange={(e) => setShowSyncDot(e.target.checked)}
+                      />
+                      Show sync status dot on homepage
+                    </label>
+                    {dataSaverRestricted && (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", padding: "0.55rem 0.7rem", borderRadius: 8, background: "rgba(245, 158, 11, 0.12)", border: "1px solid rgba(245, 158, 11, 0.4)", fontSize: "0.75rem", color: "#fbbf24" }}>
+                  <span>Data Saver is blocking LAN sync</span>
+                  <button
+                    onClick={() => (window as any).AndroidDataSaver?.openSettings?.()}
+                    style={{ padding: "0.25rem 0.55rem", borderRadius: 6, background: "#f59e0b", color: "#111", border: "none", fontWeight: 600, fontSize: "0.72rem", whiteSpace: "nowrap" }}
+                  >
+                    Allow
+                  </button>
+                </div>
+              )}
+              <button
+                      onClick={() => setShowQrPair((v) => !v)}
+                      style={{ alignSelf: 'flex-start', fontSize: '0.75rem', padding: '0.35rem 0.65rem', borderRadius: 6 }}
+                    >
+                      {showQrPair ? 'Hide QR Pairing' : 'Pair via QR / IP'}
+                    </button>
+                    {showQrPair && (
+                      <QrPairModal
+                        onClose={() => setShowQrPair(false)}
+                        onPaired={() => {
+                          invoke<{ name: string; addr: string }[]>("list_lan_peers")
+                            .then(setLanPeers)
+                            .catch(() => {});
+                        }}
+                      />
+                    )}
                     {lanPeers.length === 0 ? (
                       <div style={{ fontSize: '0.78rem', color: '#6b7280', padding: '0.45rem 0.65rem', background: '#0b0d12', border: '1px dashed #2e3345', borderRadius: 8 }}>
                         Searching for other devices running Emotion Tracker...
